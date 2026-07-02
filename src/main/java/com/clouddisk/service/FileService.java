@@ -4,6 +4,9 @@ import com.clouddisk.dto.*;
 import com.clouddisk.entity.ChunkRecord;
 import com.clouddisk.entity.FileRecord;
 import com.clouddisk.entity.ShareRecord;
+import com.clouddisk.exception.ConflictException;
+import com.clouddisk.exception.NotFoundException;
+import com.clouddisk.exception.VerificationException;
 import com.clouddisk.repository.ChunkRecordRepository;
 import com.clouddisk.repository.FileRecordRepository;
 import com.clouddisk.repository.ShareRecordRepository;
@@ -56,14 +59,19 @@ public class FileService {
     public UploadResult uploadChunk(MultipartFile chunk, String fileMd5, int chunkIndex) throws Exception {
         String bitmapKey = BITMAP_KEY + fileMd5;
 
-        // Check if chunk already uploaded via Redis bitmap
-        Boolean alreadyUploaded = redisTemplate.opsForValue().getBit(bitmapKey, chunkIndex);
-        if (Boolean.TRUE.equals(alreadyUploaded)) {
+        // Atomic check-and-set: setBit returns previous value
+        Boolean previousBit = redisTemplate.opsForValue().setBit(bitmapKey, chunkIndex, true);
+        if (Boolean.TRUE.equals(previousBit)) {
             return UploadResult.builder()
                     .chunkIndex(chunkIndex)
                     .uploaded(true)
                     .message("Chunk already uploaded")
                     .build();
+        }
+
+        // Set 24h TTL on bitmap key if this is the first chunk
+        if (previousBit == null || !Boolean.TRUE.equals(redisTemplate.hasKey(bitmapKey))) {
+            redisTemplate.expire(bitmapKey, 24, TimeUnit.HOURS);
         }
 
         // Upload chunk to MinIO
@@ -74,9 +82,6 @@ public class FileService {
                 .stream(chunk.getInputStream(), chunk.getSize(), -1)
                 .contentType("application/octet-stream")
                 .build());
-
-        // Set bit in Redis bitmap
-        redisTemplate.opsForValue().setBit(bitmapKey, chunkIndex, true);
 
         // Save ChunkRecord to H2
         String chunkId = UUID.randomUUID().toString().replace("-", "");
@@ -121,15 +126,15 @@ public class FileService {
         String fileMd5 = request.getFileMd5();
         String lockKey = MERGE_LOCK_KEY + fileMd5;
 
-        // Distributed lock with spin retry
+        // Distributed lock with spin retry — 10min TTL for large file merges
         boolean locked = false;
         for (int i = 0; i < MERGE_MAX_RETRIES; i++) {
-            locked = Boolean.TRUE.equals(redisTemplate.opsForValue().setIfAbsent(lockKey, "1", 30, TimeUnit.SECONDS));
+            locked = Boolean.TRUE.equals(redisTemplate.opsForValue().setIfAbsent(lockKey, "1", 10, TimeUnit.MINUTES));
             if (locked) break;
             Thread.sleep(MERGE_RETRY_SLEEP_MS);
         }
         if (!locked) {
-            throw new RuntimeException("Merge already in progress for file: " + fileMd5);
+            throw new ConflictException("Merge already in progress for file: " + fileMd5);
         }
 
         try {
@@ -173,7 +178,7 @@ public class FileService {
                 }
                 String computedMd5 = sb.toString();
                 if (!computedMd5.equalsIgnoreCase(fileMd5)) {
-                    throw new RuntimeException("MD5 mismatch after merge. Expected: " + fileMd5 + ", Got: " + computedMd5);
+                    throw new VerificationException("MD5 mismatch after merge — file may be corrupted");
                 }
             }
 
@@ -208,7 +213,7 @@ public class FileService {
 
     public ShareResult createShareLink(ShareRequest request) {
         FileRecord fileRecord = fileRecordRepository.findById(request.getFileId())
-                .orElseThrow(() -> new RuntimeException("File not found: " + request.getFileId()));
+                .orElseThrow(() -> new NotFoundException("File not found: " + request.getFileId()));
 
         String shareToken = UUID.randomUUID().toString().replace("-", "").substring(0, 16);
         long expireMinutes = request.getExpireMinutes() != null ? request.getExpireMinutes() : 30;
@@ -241,16 +246,16 @@ public class FileService {
         String fileId = redisTemplate.opsForValue().get(SHARE_KEY + token);
         if (fileId != null) {
             return fileRecordRepository.findById(fileId)
-                    .orElseThrow(() -> new RuntimeException("File not found: " + fileId));
+                    .orElseThrow(() -> new NotFoundException("File not found for share"));
         }
 
         // Fall back to H2
         ShareRecord shareRecord = shareRecordRepository.findByShareToken(token)
-                .orElseThrow(() -> new RuntimeException("Share link not found or expired"));
+                .orElseThrow(() -> new NotFoundException("Share link not found or expired"));
 
-        if (shareRecord.getExpireAt().isBefore(LocalDateTime.now())) {
+        if (!shareRecord.getExpireAt().isAfter(LocalDateTime.now())) {
             shareRecordRepository.delete(shareRecord);
-            throw new RuntimeException("Share link has expired");
+            throw new NotFoundException("Share link has expired");
         }
 
         // Re-cache in Redis
@@ -261,12 +266,12 @@ public class FileService {
         }
 
         return fileRecordRepository.findById(shareRecord.getFileId())
-                .orElseThrow(() -> new RuntimeException("File not found: " + shareRecord.getFileId()));
+                .orElseThrow(() -> new NotFoundException("File not found for share"));
     }
 
     public FileRecord getFileInfo(String fileId) {
         return fileRecordRepository.findById(fileId)
-                .orElseThrow(() -> new RuntimeException("File not found: " + fileId));
+                .orElseThrow(() -> new NotFoundException("File not found: " + fileId));
     }
 
     public String getDownloadUrl(String storagePath) throws Exception {
