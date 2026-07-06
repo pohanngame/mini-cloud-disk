@@ -1,0 +1,15 @@
+spring:
+  datasource:
+    url: jdbc:h2:file:/data/clouddisk;AUTO_SERVER=TRUE
+
+  h2:
+    console:
+      enabled: false
+
+  data:
+    redis:
+      host: redis
+      port: 6379
+
+minio:
+  endpoint: http://minio:9000

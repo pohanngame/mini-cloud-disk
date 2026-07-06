@@ -1,7 +1,36 @@
+# Build output
 target/
 *.class
 *.jar
-*.log
-data/
+*.war
+*.ear
+
+# IDE
 .idea/
 *.iml
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Runtime data
+data/
+*.log
+*.trace.db
+*.mv.db
+logs/
+
+# Docker
+docker-compose.override.yml
+
+# Maven
+.mvn/wrapper/maven-wrapper.jar
+
+# Environment
+.env
+.env.local
